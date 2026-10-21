@@ -30,8 +30,8 @@ async def scan_cycle():
         nodes=db.rows("SELECT * FROM nodes WHERE enabled=1 ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END,COALESCE(checked,0)")
         sem=asyncio.Semaphore(S.concurrency)
         async def do(n):
-            await asyncio.sleep(S.between)
             async with sem:
+                await asyncio.sleep(S.between)
                 state['current']={'id':n['id'],'label':n['label']}; result=await check(n['uri']); now=time.time()
                 with db.conn() as c:
                     c.execute("UPDATE nodes SET state=?,latency=?,speed=?,ip=?,country=?,cc=?,checked=?,success=CASE WHEN ?='online' THEN ? ELSE success END,error=?,checks=checks+1,updated=? WHERE id=?",(result['state'],result['latency'],result['speed'],result['ip'],result['country'],result['cc'],now,result['state'],now,result['error'],now,n['id']))
