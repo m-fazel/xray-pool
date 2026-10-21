@@ -42,7 +42,7 @@ def delete_source(sid:int,x_admin_token:str|None=Header(default=None)):
     return {'ok':True}
 @app.post('/api/scan')
 async def scan(x_admin_token:str|None=Header(default=None)):
-    auth(x_admin_token); asyncio.create_task(worker.scan_cycle()); return {'ok':True}
+    auth(x_admin_token); asyncio.create_task(worker.scan_cycle(force=True)); return {'ok':True, 'queued':True}
 @app.get('/sub/all')
 def sub(token:str|None=None):
     if S.token and S.token!='change-me' and (not token or not secrets.compare_digest(token,S.token)): raise HTTPException(401,'Subscription token required')
