@@ -30,6 +30,7 @@ async def scan_cycle():
         nodes=db.rows("SELECT * FROM nodes WHERE enabled=1 ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END,COALESCE(checked,0)")
         sem=asyncio.Semaphore(S.concurrency)
         async def do(n):
+            await asyncio.sleep(S.between)
             async with sem:
                 state['current']={'id':n['id'],'label':n['label']}; result=await check(n['uri']); now=time.time()
                 with db.conn() as c:
