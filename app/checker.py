@@ -1,5 +1,6 @@
 import asyncio
 import json
+import ipaddress
 import socket
 import tempfile
 import time
@@ -18,6 +19,56 @@ def freeport():
         return s.getsockname()[1]
 
 
+async def pin_public_endpoint(outbound_config):
+    """Resolve the proxy endpoint once and refuse non-public targets.
+
+    Pinning the resolved public IP prevents subscription URLs from making the
+    checker connect to loopback, private, link-local, or other special ranges.
+    TLS/Reality SNI and WebSocket Host settings remain unchanged.
+    """
+    protocol = outbound_config.get('protocol')
+    settings = outbound_config.get('settings', {})
+
+    if protocol in ('vless', 'vmess'):
+        servers = settings.get('vnext') or []
+    else:
+        servers = settings.get('servers') or []
+
+    if not servers:
+        raise ValueError('Proxy outbound has no server endpoint')
+
+    server = servers[0]
+    host = str(server.get('address') or '').strip()
+    port = int(server.get('port') or 0)
+    if not host or not port:
+        raise ValueError('Proxy endpoint is missing host or port')
+
+    try:
+        literal_ip = ipaddress.ip_address(host.split('%', 1)[0])
+    except ValueError:
+        loop = asyncio.get_running_loop()
+        records = await asyncio.wait_for(
+            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
+            timeout=4.0,
+        )
+        candidates = []
+        for record in records:
+            try:
+                candidate = ipaddress.ip_address(record[4][0].split('%', 1)[0])
+            except ValueError:
+                continue
+            if candidate.is_global:
+                candidates.append(candidate)
+    else:
+        candidates = [literal_ip] if literal_ip.is_global else []
+
+    if not candidates:
+        raise ValueError('Proxy endpoint does not resolve to a globally routable IP')
+
+    # Pin Xray to the validated address; original TLS SNI/WS Host are retained.
+    server['address'] = str(candidates[0])
+
+
 async def check(uri, *, known_ip=None, known_country=None, known_cc=None, do_speed=False):
     """Run one bounded Xray probe. Speed and GeoIP requests are deliberately throttled."""
     port = freeport()
@@ -26,6 +77,9 @@ async def check(uri, *, known_ip=None, known_country=None, known_cc=None, do_spe
     speed_tested = False
 
     try:
+        proxy_outbound = outbound(uri)
+        await pin_public_endpoint(proxy_outbound)
+
         cfg = {
             'log': {'loglevel': 'error'},
             'inbounds': [{
@@ -35,7 +89,7 @@ async def check(uri, *, known_ip=None, known_country=None, known_cc=None, do_spe
                 'protocol': 'socks',
                 'settings': {'udp': False},
             }],
-            'outbounds': [outbound(uri), {'tag': 'direct', 'protocol': 'freedom'}],
+            'outbounds': [proxy_outbound, {'tag': 'direct', 'protocol': 'freedom'}],
             'routing': {'rules': [{
                 'type': 'field',
                 'inboundTag': ['inbound-0'],
