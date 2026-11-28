@@ -18,44 +18,109 @@ state = {
 lock = asyncio.Lock()
 
 
+async def _fetch_limited(client, url):
+    """Fetch one subscription without buffering an unbounded response."""
+    chunks = []
+    size = 0
+    async with client.stream(
+        "GET", url, headers={"User-Agent": "Xray-Pool/1.1"}
+    ) as response:
+        response.raise_for_status()
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if size > S.max_source_bytes:
+                raise ValueError(f"Source exceeds MAX_SOURCE_BYTES ({S.max_source_bytes})")
+            chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 async def refresh():
-    for src in db.rows('SELECT * FROM sources WHERE enabled=1'):
-        try:
-            async with httpx.AsyncClient(timeout=25, follow_redirects=True, trust_env=False) as client:
-                response = await client.get(src['url'], headers={'User-Agent': 'Xray-Pool/1.0'})
-                response.raise_for_status()
-            now = time.time()
-            for uri in parse(response.text):
-                fingerprint = fp(uri)
-                old = db.one('SELECT id,source_ids FROM nodes WHERE fp=?', (fingerprint,))
-                ids = set(json.loads(old['source_ids'])) if old else set()
-                ids.add(src['id'])
+    sources = db.rows(
+        "SELECT * FROM sources WHERE enabled=1 "
+        "ORDER BY COALESCE(last_fetch,0), id LIMIT ?",
+        (S.max_sources,),
+    )
+    timeout = httpx.Timeout(S.source_timeout, connect=min(5, S.source_timeout))
+    limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+
+    # One client and one source at a time: bounded sockets and no fetch fan-out.
+    async with httpx.AsyncClient(
+        timeout=timeout, follow_redirects=True, trust_env=False, limits=limits
+    ) as client:
+        for src in sources:
+            try:
+                body = await _fetch_limited(client, src["url"])
+                uris = parse(body)[:S.max_nodes_per_source]
+                now = time.time()
+
                 with db.conn() as conn:
-                    if old:
-                        conn.execute(
-                            'UPDATE nodes SET source_ids=?,updated=? WHERE id=?',
-                            (json.dumps(sorted(ids)), now, old['id']),
-                        )
-                    else:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO nodes(fp,uri,protocol,label,source_ids,state,created,updated) "
-                            "VALUES(?,?,?,?,?,'pending',?,?)",
-                            (fingerprint, uri, uri.split('://')[0], label(uri),
-                             json.dumps([src['id']]), now, now),
-                        )
-            with db.conn() as conn:
-                conn.execute(
-                    'UPDATE sources SET last_fetch=?,last_error=NULL WHERE id=?',
-                    (now, src['id']),
-                )
-        except Exception as exc:
-            with db.conn() as conn:
-                conn.execute(
-                    'UPDATE sources SET last_fetch=?,last_error=? WHERE id=?',
-                    (time.time(), str(exc)[:400], src['id']),
-                )
-            log.warning('source %s: %s', src['id'], exc)
-    state['last_refresh'] = time.time()
+                    node_count = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+                    for uri in uris:
+                        fingerprint = fp(uri)
+                        old = conn.execute(
+                            "SELECT id,source_ids FROM nodes WHERE fp=?",
+                            (fingerprint,),
+                        ).fetchone()
+
+                        if old:
+                            try:
+                                ids = set(json.loads(old["source_ids"] or "[]"))
+                            except (TypeError, ValueError):
+                                ids = set()
+                            ids.add(src["id"])
+                            conn.execute(
+                                "UPDATE nodes SET source_ids=?,updated=? WHERE id=?",
+                                (json.dumps(sorted(ids)), now, old["id"]),
+                            )
+                        elif node_count < S.max_nodes:
+                            cursor = conn.execute(
+                                """INSERT OR IGNORE INTO nodes
+                                   (fp,uri,protocol,label,source_ids,state,created,updated)
+                                   VALUES(?,?,?,?,?,'pending',?,?)""",
+                                (
+                                    fingerprint, uri, uri.split("://", 1)[0],
+                                    label(uri), json.dumps([src["id"]]), now, now,
+                                ),
+                            )
+                            if cursor.rowcount:
+                                node_count += 1
+
+                    conn.execute(
+                        "UPDATE sources SET last_fetch=?,last_error=NULL WHERE id=?",
+                        (now, src["id"]),
+                    )
+
+            except Exception as exc:
+                with db.conn() as conn:
+                    conn.execute(
+                        "UPDATE sources SET last_fetch=?,last_error=? WHERE id=?",
+                        (time.time(), str(exc)[:400], src["id"]),
+                    )
+                log.warning("source %s: %s", src["id"], exc)
+
+    trim_node_pool()
+    state["last_refresh"] = time.time()
+
+
+def trim_node_pool():
+    """Trim databases from older versions, preserving online/recent nodes first."""
+    with db.conn() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+        excess = count - S.max_nodes
+        if excess > 0:
+            conn.execute(
+                """DELETE FROM nodes WHERE id IN (
+                       SELECT id FROM nodes
+                       ORDER BY
+                           CASE state WHEN 'offline' THEN 0
+                                      WHEN 'pending' THEN 1 ELSE 2 END,
+                           COALESCE(checked,0) ASC,
+                           COALESCE(created,0) ASC,
+                           id ASC
+                       LIMIT ?
+                   )""",
+                (excess,),
+            )
 
 
 def _speed_due(node, now):
