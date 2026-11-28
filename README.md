@@ -1,0 +1,77 @@
+# Xray Pool
+
+A small personal Xray subscription collector. It fetches configured subscription sources, parses supported Xray links, deduplicates them, validates nodes through a temporary local Xray SOCKS inbound, detects the real exit IP/country, and publishes Base64 subscriptions compatible with clients such as v2rayNG.
+
+## Low-resource mode for a shared VPS
+
+Defaults are deliberately conservative for a VPS that also runs 3x-ui:
+
+- One Xray validation process at a time.
+- One node per scan cycle, at least 30 seconds apart.
+- Source refresh once per hour; sources are fetched sequentially.
+- Maximum 40 sources, 2 MB per source, 500 parsed nodes per source, and 2,000 nodes in SQLite.
+- Speed tests are disabled by default and require both ENABLE_SPEED_TEST=true and ALLOW_SPEED_TESTS=true.
+- Only nodes successfully checked in the last 24 hours are published.
+- The systemd unit caps this service cgroup, including child Xray processes, at 20% CPU and 256 MB RAM.
+
+The systemd limits apply only to xray-pool.service; they do not change or restart 3x-ui. If the pool reaches its memory limit, systemd contains the impact to the pool service rather than letting it consume memory without bounds.
+
+## Requirements
+
+- Linux with systemd.
+- Python 3.10+.
+- Xray-core installed at /usr/local/bin/xray (or set XRAY_BIN).
+- git and python3-venv.
+
+## Install
+
+Create a dedicated service account and install the app:
+
+```bash
+sudo useradd --system --home-dir /opt/xray-pool --shell /usr/sbin/nologin xraypool
+sudo install -d -o root -g xraypool -m 0750 /opt/xray-pool
+sudo git clone https://github.com/m-fazel/xray-pool.git /opt/xray-pool
+sudo chown -R root:xraypool /opt/xray-pool
+sudo chmod -R g+rX /opt/xray-pool
+sudo install -d -o xraypool -g xraypool -m 0750 /opt/xray-pool/data
+
+sudo python3 -m venv /opt/xray-pool/.venv
+sudo /opt/xray-pool/.venv/bin/pip install --no-cache-dir -r /opt/xray-pool/requirements.txt
+
+sudo install -o root -g xraypool -m 0640 /opt/xray-pool/.env.example /opt/xray-pool/.env
+sudo nano /opt/xray-pool/.env
+```
+
+Set different long random values for ADMIN_TOKEN and SUBSCRIPTION_TOKEN. Keep HOST=127.0.0.1. If an older .env exists, the code clamps aggressive scan intervals to conservative minimums. Speed tests remain disabled unless both opt-in flags are true. Copying .env.example does not overwrite an existing .env.
+
+Install and start:
+
+```bash
+sudo install -o root -g root -m 0644 /opt/xray-pool/deploy/systemd/xray-pool.service /etc/systemd/system/xray-pool.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now xray-pool
+sudo systemctl status xray-pool
+sudo journalctl -u xray-pool -f
+```
+
+## Subscription URLs
+
+Use SUBSCRIPTION_TOKEN from .env:
+
+- All countries: http://127.0.0.1:8787/sub/all?token=YOUR_SUBSCRIPTION_TOKEN
+- Russia: http://127.0.0.1:8787/sub/ru?token=YOUR_SUBSCRIPTION_TOKEN
+- Germany: http://127.0.0.1:8787/sub/de?token=YOUR_SUBSCRIPTION_TOKEN
+- United States: http://127.0.0.1:8787/sub/us?token=YOUR_SUBSCRIPTION_TOKEN
+- Türkiye: http://127.0.0.1:8787/sub/tr?token=YOUR_SUBSCRIPTION_TOKEN
+
+For v2rayNG outside the VPS, put the app behind an HTTPS reverse proxy and use its public HTTPS URL. Do not bind FastAPI to 0.0.0.0 or expose port 8787 directly.
+
+## Resource tuning
+
+The supplied systemd unit sets CPUQuota=20%, MemoryHigh=192M, MemoryMax=256M, low CPU/I/O weights and Nice=10. These are limits for the pool service only.
+
+To reduce load further, increase SCAN_INTERVAL_SECONDS or NODE_RECHECK_SECONDS. Do not increase concurrency on a 1-vCPU server. Keep both speed-test flags disabled unless speed ranking is essential.
+
+## Supported links
+
+VLESS, VMess, Trojan, Shadowsocks, SOCKS, and SOCKS5. Clash YAML, Hysteria2, TUIC, and WireGuard are not parsed by the current parser.
