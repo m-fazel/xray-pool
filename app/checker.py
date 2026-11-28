@@ -79,15 +79,22 @@ async def check(uri, *, known_ip=None, known_country=None, known_cc=None, do_spe
             country = known_country or ''
             cc = known_cc or ''
             # GeoIP is only useful when an exit IP is first seen or has changed.
-            if ip and ip != known_ip:
+            if ip and (ip != known_ip or not known_country or not known_cc):
                 country = ''
                 cc = ''
                 try:
-                    geo = (await client.get(S.geo_url.format(ip=quote(ip, safe='')))).json()
-                    if geo.get('status') == 'success':
-                        country = geo.get('country', '')
-                        cc = geo.get('countryCode', '')
+                    geo_response = await client.get(
+                        S.geo_url.format(ip=quote(ip, safe='')),
+                        timeout=httpx.Timeout(3.0, connect=2.0),
+                    )
+                    geo_response.raise_for_status()
+                    geo = geo_response.json()
+                    geo_ok = geo.get('success') is True or geo.get('status') == 'success'
+                    if geo_ok:
+                        country = geo.get('country', '') or ''
+                        cc = geo.get('country_code') or geo.get('countryCode') or ''
                 except Exception:
+                    # GeoIP failure must not mark a working proxy as offline.
                     pass
 
             speed = None
