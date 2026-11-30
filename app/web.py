@@ -8,26 +8,42 @@ from . import db,worker
 from .config import S
 @asynccontextmanager
 async def lifespan(app):
-    db.init(); task=asyncio.create_task(worker.loop()); yield; task.cancel()
+    db.init(); worker.trim_node_pool(); task=asyncio.create_task(worker.loop()); yield; task.cancel()
     try: await task
     except asyncio.CancelledError: pass
 app=FastAPI(title='Xray Pool',lifespan=lifespan)
 def auth(token):
-    if not S.token or S.token=='change-me': raise HTTPException(503,'Set secure ADMIN_TOKEN in .env')
-    if not token or not secrets.compare_digest(token,S.token): raise HTTPException(401,'Invalid admin token')
+    if not S.token or S.token == "change-me":
+        raise HTTPException(503, "Set a secure ADMIN_TOKEN in .env")
+    if not token or not secrets.compare_digest(token, S.token):
+        raise HTTPException(401, "Invalid admin token")
+
+
+def subscription_auth(token):
+    if not S.subscription_token or S.subscription_token == "change-me":
+        raise HTTPException(503, "Set a secure SUBSCRIPTION_TOKEN in .env")
+    if not token or not secrets.compare_digest(token, S.subscription_token):
+        raise HTTPException(401, "Invalid subscription token")
 class Source(BaseModel): url:HttpUrl
 @app.get('/healthz')
 def health(): return {'ok':True}
 @app.get('/api/status')
-def status():
+def status(x_admin_token: str|None=Header(default=None)):
+    auth(x_admin_token)
     return {'worker':worker.state,'total':db.one('SELECT COUNT(*) n FROM nodes')['n'],'online':db.one("SELECT COUNT(*) n FROM nodes WHERE state='online'")['n'],'offline':db.one("SELECT COUNT(*) n FROM nodes WHERE state='offline'")['n'],'pending':db.one("SELECT COUNT(*) n FROM nodes WHERE state='pending'")['n'],'sources':db.one('SELECT COUNT(*) n FROM sources WHERE enabled=1')['n']}
 @app.get('/api/nodes')
-def nodes(): return db.rows("SELECT id,protocol,label,state,latency,speed,ip,country,cc,checked,error,checks FROM nodes ORDER BY CASE state WHEN 'online' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,latency IS NULL,latency")
+def nodes(x_admin_token: str|None=Header(default=None)):
+    auth(x_admin_token)
+    return db.rows("SELECT id,protocol,label,state,latency,speed,ip,country,cc,checked,error,checks FROM nodes ORDER BY CASE state WHEN 'online' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,latency IS NULL,latency")
 @app.get('/api/sources')
-def sources(): return db.rows('SELECT id,url,enabled,last_fetch,last_error,added FROM sources ORDER BY id DESC')
+def sources(x_admin_token: str|None=Header(default=None)):
+    auth(x_admin_token)
+    return db.rows('SELECT id,url,enabled,last_fetch,last_error,added FROM sources ORDER BY id DESC')
 @app.post('/api/sources')
 def add_source(data:Source,x_admin_token:str|None=Header(default=None)):
     auth(x_admin_token)
+    if db.one('SELECT COUNT(*) n FROM sources')['n'] >= S.max_sources:
+        raise HTTPException(409, f'Source limit reached (MAX_SOURCES={S.max_sources})')
     try:
         with db.conn() as c: c.execute('INSERT INTO sources(url,added) VALUES(?,?)',(str(data.url),time.time()))
     except Exception: raise HTTPException(409,'Source already exists')
@@ -43,15 +59,44 @@ def delete_source(sid:int,x_admin_token:str|None=Header(default=None)):
 @app.post('/api/scan')
 async def scan(x_admin_token:str|None=Header(default=None)):
     auth(x_admin_token); asyncio.create_task(worker.scan_cycle(force=True)); return {'ok':True, 'queued':True}
+def build_subscription(token: str|None, country_code: str|None=None):
+    subscription_auth(token)
+    cutoff = time.time() - S.subscription_max_age
+    sql = """SELECT uri,cc,ip,latency,speed FROM nodes
+             WHERE enabled=1 AND state='online' AND ip IS NOT NULL AND checked >= ?"""
+    params = [cutoff]
+    if country_code:
+        sql += " AND UPPER(cc)=?"
+        params.append(country_code.upper())
+    sql += " ORDER BY CASE WHEN latency IS NULL THEN 1 ELSE 0 END, latency LIMIT ?"
+    params.append(S.subscription_max_nodes)
+
+    links=[]
+    for n in db.rows(sql, tuple(params)):
+        cc=(n['cc'] or 'XX').upper()
+        flag=''.join(chr(ord(ch)+127397) for ch in cc) if len(cc)==2 and cc.isalpha() else '🏳️'
+        ping=f"{n['latency']:.0f}ms" if n['latency'] is not None else 'na'
+        speed=f"{n['speed']:.1f}Mbps" if n['speed'] is not None else 'na'
+        links.append(n['uri'].split('#',1)[0]+'#'+quote(f'{flag} {cc} | {n["ip"]} | {ping} | {speed}',safe=''))
+
+    title = 'Xray Pool' if not country_code else f'Xray Pool {country_code.upper()}'
+    return PlainTextResponse(
+        base64.b64encode('\n'.join(links).encode()).decode(),
+        headers={'Cache-Control':'no-store','profile-title':title},
+    )
+
+
 @app.get('/sub/all')
 def sub(token:str|None=None):
-    if S.token and S.token!='change-me' and (not token or not secrets.compare_digest(token,S.token)): raise HTTPException(401,'Subscription token required')
-    links=[]
-    for n in db.rows("SELECT uri,cc,ip,latency,speed FROM nodes WHERE enabled=1 AND state='online' AND ip IS NOT NULL ORDER BY latency"):
-        cc=(n['cc'] or 'XX').upper(); flag=''.join(chr(ord(ch)+127397) for ch in cc) if len(cc)==2 and cc.isalpha() else '🏳️'
-        ping=f"{n['latency']:.0f}ms" if n['latency'] is not None else 'na'; speed=f"{n['speed']:.1f}Mbps" if n['speed'] is not None else 'na'
-        links.append(n['uri'].split('#',1)[0]+'#'+quote(f'{flag} {cc} | {n["ip"]} | {ping} | {speed}',safe=''))
-    return PlainTextResponse(base64.b64encode('\n'.join(links).encode()).decode(),headers={'Cache-Control':'no-store','profile-title':'Xray Pool'})
+    return build_subscription(token)
+
+
+@app.get('/sub/{country_code}')
+def sub_country(country_code: str, token: str|None=None):
+    cc = country_code.upper()
+    if len(cc) != 2 or not cc.isalpha():
+        raise HTTPException(404, 'Use a two-letter ISO country code, e.g. /sub/ru')
+    return build_subscription(token, cc)
 @app.get('/',response_class=HTMLResponse)
 def dashboard(): return HTML
 HTML=r'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xray Pool</title><style>

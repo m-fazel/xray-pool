@@ -1,0 +1,43 @@
+[Unit]
+Description=Xray Pool - low resource subscription collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xraypool
+Group=xraypool
+WorkingDirectory=/opt/xray-pool
+EnvironmentFile=/opt/xray-pool/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/xray-pool/.venv/bin/python -m app
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillMode=control-group
+UMask=0077
+
+# Hard limits apply to this service and its child Xray probe processes.
+CPUQuota=20%
+CPUWeight=10
+MemoryHigh=192M
+MemoryMax=256M
+TasksMax=24
+Nice=10
+IOSchedulingClass=idle
+IOWeight=10
+OOMScoreAdjust=500
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/xray-pool/data
+
+[Install]
+WantedBy=multi-user.target
