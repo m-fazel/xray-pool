@@ -13,6 +13,24 @@ from .config import S
 from .parser import outbound
 
 
+class ProbeUnavailable(RuntimeError):
+    pass
+
+
+async def _probe_ip(client):
+    body = bytearray()
+    async with client.stream('GET', S.ip_url) as response:
+        response.raise_for_status()
+        async for chunk in response.aiter_bytes(chunk_size=81):
+            body.extend(chunk)
+            if len(body) > 80:
+                raise ValueError('IP check response is too large')
+    ip = ipaddress.ip_address(body.decode('ascii').strip())
+    if not ip.is_global:
+        raise ValueError('IP check did not return a public address')
+    return str(ip)
+
+
 def freeport():
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))
@@ -98,14 +116,17 @@ async def check(uri, *, known_ip=None, known_country=None, known_cc=None, do_spe
         }
 
         # Keep the temporary configuration until the child process has exited.
-        temp_dir = tempfile.TemporaryDirectory(prefix='xpool-')
-        path = Path(temp_dir.name) / 'config.json'
-        path.write_text(json.dumps(cfg), encoding='utf-8')
-        proc = await asyncio.create_subprocess_exec(
-            S.xray_bin, 'run', '-c', str(path),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        try:
+            temp_dir = tempfile.TemporaryDirectory(prefix='xpool-')
+            path = Path(temp_dir.name) / 'config.json'
+            path.write_text(json.dumps(cfg), encoding='utf-8')
+            proc = await asyncio.create_subprocess_exec(
+                S.xray_bin, 'run', '-c', str(path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            raise ProbeUnavailable(f'Could not start the local Xray probe: {exc}') from exc
 
         end = time.monotonic() + S.timeout
         while time.monotonic() < end:
@@ -117,7 +138,7 @@ async def check(uri, *, known_ip=None, known_country=None, known_cc=None, do_spe
             except OSError:
                 await asyncio.sleep(0.1)
         else:
-            raise TimeoutError('Xray startup timeout')
+            raise ProbeUnavailable('Local Xray probe did not start in time')
 
         async with httpx.AsyncClient(
             proxy=f'socks5://127.0.0.1:{port}',
@@ -125,9 +146,7 @@ async def check(uri, *, known_ip=None, known_country=None, known_cc=None, do_spe
             trust_env=False,
         ) as client:
             started = time.monotonic()
-            response = await client.get(S.ip_url)
-            response.raise_for_status()
-            ip = response.text.strip()[:80]
+            ip = await asyncio.wait_for(_probe_ip(client), timeout=S.timeout)
             latency = round((time.monotonic() - started) * 1000, 1)
 
             country = known_country or ''
@@ -181,7 +200,7 @@ async def check(uri, *, known_ip=None, known_country=None, known_cc=None, do_spe
                 'speed_tested': speed_tested,
             }
 
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, ProbeUnavailable, ImportError):
         raise
     except Exception as exc:
         return {

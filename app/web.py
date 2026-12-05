@@ -30,7 +30,16 @@ def health(): return {'ok':True}
 @app.get('/api/status')
 def status(x_admin_token: str|None=Header(default=None)):
     auth(x_admin_token)
-    return {'worker':worker.state,'total':db.one('SELECT COUNT(*) n FROM nodes')['n'],'online':db.one("SELECT COUNT(*) n FROM nodes WHERE state='online'")['n'],'offline':db.one("SELECT COUNT(*) n FROM nodes WHERE state='offline'")['n'],'pending':db.one("SELECT COUNT(*) n FROM nodes WHERE state='pending'")['n'],'sources':db.one('SELECT COUNT(*) n FROM sources WHERE enabled=1')['n']}
+    now = time.time()
+    counts = db.one(f"""SELECT COUNT(*) total,
+        COUNT(CASE WHEN state='online' THEN 1 END) online,
+        COUNT(CASE WHEN state='offline' THEN 1 END) offline,
+        COUNT(CASE WHEN state='pending' THEN 1 END) pending,
+        MIN(COUNT(CASE WHEN {db.PUBLISHABLE} THEN 1 END), ?) published,
+        (SELECT COUNT(*) FROM node_cooldowns WHERE retry_at > ?) cooling_down,
+        (SELECT COUNT(*) FROM sources WHERE enabled=1) sources
+        FROM nodes""", (now - S.subscription_max_age, S.subscription_max_nodes, now))
+    return {'worker': worker.state, **counts}
 @app.get('/api/nodes')
 def nodes(x_admin_token: str|None=Header(default=None)):
     auth(x_admin_token)
@@ -54,21 +63,22 @@ def delete_source(sid:int,x_admin_token:str|None=Header(default=None)):
     with db.conn() as c:
         c.execute('DELETE FROM sources WHERE id=?',(sid,))
         for n in c.execute('SELECT id,source_ids FROM nodes').fetchall():
-            ids=set(json.loads(n['source_ids'] or '[]')); ids.discard(sid); c.execute('UPDATE nodes SET source_ids=? WHERE id=?',(json.dumps(sorted(ids)),n['id']))
+            ids=db.source_ids(n['source_ids']); ids.discard(sid); c.execute('UPDATE nodes SET source_ids=? WHERE id=?',(json.dumps(sorted(ids)),n['id']))
     return {'ok':True}
 @app.post('/api/scan')
 async def scan(x_admin_token:str|None=Header(default=None)):
-    auth(x_admin_token); asyncio.create_task(worker.scan_cycle(force=True)); return {'ok':True, 'queued':True}
+    auth(x_admin_token)
+    worker.scan_requested = True
+    return {'ok':True, 'queued':True}
 def build_subscription(token: str|None, country_code: str|None=None):
     subscription_auth(token)
     cutoff = time.time() - S.subscription_max_age
-    sql = """SELECT uri,cc,ip,latency,speed FROM nodes
-             WHERE enabled=1 AND state='online' AND ip IS NOT NULL AND checked >= ?"""
+    sql = f"SELECT uri,cc,ip,latency,speed FROM nodes WHERE {db.PUBLISHABLE}"
     params = [cutoff]
     if country_code:
         sql += " AND UPPER(cc)=?"
         params.append(country_code.upper())
-    sql += " ORDER BY CASE WHEN latency IS NULL THEN 1 ELSE 0 END, latency LIMIT ?"
+    sql += " ORDER BY latency, id LIMIT ?"
     params.append(S.subscription_max_nodes)
 
     links=[]
@@ -109,7 +119,7 @@ body{margin:0;background:#0b1020;color:#e7edf7;font:14px system-ui}main{max-widt
 const $=x=>document.getElementById(x);$('token').value=sessionStorage.token||'';$('token').onchange=()=>sessionStorage.token=$('token').value;
 function esc(x){return String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function dt(x){return x?new Date(x*1000).toLocaleString():'—'}
 async function api(url,opt={}){opt.headers={...(opt.headers||{}),'X-Admin-Token':$('token').value};let r=await fetch(url,opt),j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.detail||r.statusText);return j}
-async function load(){try{let [s,n,src]=await Promise.all([api('/api/status'),api('/api/nodes'),api('/api/sources')]);$('total').textContent=s.total;$('online').textContent=s.online;$('offline').textContent=s.offline;$('sourcesN').textContent=s.sources;$('meta').textContent=`Worker: ${s.worker.running?'running':'stopped'} · Pending ${s.pending} · Current ${s.worker.current?.label||'idle'} · Last cycle ${dt(s.worker.last_cycle)}`;$('nodes').innerHTML=n.map(x=>`<tr><td class="${x.state}">${x.state}</td><td>${esc(x.protocol)}</td><td>${esc(x.cc||'—')} ${esc(x.country||'')}</td><td>${esc(x.ip||'—')}</td><td>${x.latency==null?'—':x.latency+' ms'}</td><td>${x.speed==null?'—':x.speed+' Mbps'}</td><td title="${esc(x.error||'')}">${esc(x.label||x.error||'—')}</td><td>${dt(x.checked)}</td></tr>`).join('');$('sources').innerHTML=src.map(x=>`<p>${esc(x.url)} <small>${x.last_fetch?dt(x.last_fetch):'not fetched'} ${x.last_error?' · '+esc(x.last_error):''}</small> <button onclick="removeSource(${x.id})">Remove</button></p>`).join('')||'No sources added'}catch(e){$('msg').textContent=e.message}}
+async function load(){try{let [s,n,src]=await Promise.all([api('/api/status'),api('/api/nodes'),api('/api/sources')]);$('total').textContent=s.total;$('online').textContent=s.online;$('offline').textContent=s.offline;$('sourcesN').textContent=s.sources;$('meta').textContent=`Worker: ${s.worker.running?'running':'stopped'} · Published ${s.published} · Pending ${s.pending} · Cooling down ${s.cooling_down} · Current ${s.worker.current?.label||'idle'} · Last cycle ${dt(s.worker.last_cycle)}`;$('nodes').innerHTML=n.map(x=>`<tr><td class="${x.state}">${x.state}</td><td>${esc(x.protocol)}</td><td>${esc(x.cc||'—')} ${esc(x.country||'')}</td><td>${esc(x.ip||'—')}</td><td>${x.latency==null?'—':x.latency+' ms'}</td><td>${x.speed==null?'—':x.speed+' Mbps'}</td><td title="${esc(x.error||'')}">${esc(x.label||x.error||'—')}</td><td>${dt(x.checked)}</td></tr>`).join('');$('sources').innerHTML=src.map(x=>`<p>${esc(x.url)} <small>${x.last_fetch?dt(x.last_fetch):'not fetched'} ${x.last_error?' · '+esc(x.last_error):''}</small> <button onclick="removeSource(${x.id})">Remove</button></p>`).join('')||'No sources added'}catch(e){$('msg').textContent=e.message}}
 $('form').onsubmit=async e=>{e.preventDefault();try{await api('/api/sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('url').value})});$('url').value='';$('msg').textContent='Source added';load()}catch(e){$('msg').textContent=e.message}};
 async function removeSource(id){if(confirm('Remove source? Already discovered nodes are kept.'))try{await api('/api/sources/'+id,{method:'DELETE'});load()}catch(e){alert(e.message)}}
 async function scan(){try{await api('/api/scan',{method:'POST'});$('msg').textContent='Scan queued'}catch(e){alert(e.message)}}load();setInterval(load,5000)

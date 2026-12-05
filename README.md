@@ -9,12 +9,19 @@ Defaults are deliberately conservative for a VPS that also runs 3x-ui:
 - One Xray validation process at a time.
 - One node per scan cycle, at least 30 seconds apart.
 - Source refresh once per hour; sources are fetched sequentially.
-- Maximum 40 sources, 2 MB per source, 500 parsed nodes per source, and 2,000 nodes in SQLite.
+- Maximum 40 sources, 2 MB per source, 500 new candidates per source per refresh, and 2,000 active nodes. A separate bounded SQLite table tracks retries for failed configurations.
 - Speed tests are disabled by default and require both ENABLE_SPEED_TEST=true and ALLOW_SPEED_TESTS=true.
 - Only nodes successfully checked in the last 24 hours are published.
 - The systemd unit caps this service cgroup, including child Xray processes, at 20% CPU and 256 MB RAM.
 
 The systemd limits apply only to xray-pool.service; they do not change or restart 3x-ui. If the pool reaches its memory limit, systemd contains the impact to the pool service rather than letting it consume memory without bounds.
+
+## Node lifecycle
+
+- The worker matches configurations across sources by protocol, endpoint, credentials and connection settings. Display names, JSON key order, Base64 formatting and equivalent URL encodings are ignored. On first startup after an upgrade, SQLite merges existing duplicates and keeps a recently successful record when available.
+- A new candidate enters the subscription only after an HTTPS check through Xray returns a public exit IP. Nodes that are still healthy stay in the pool when an upstream source drops them or fails to refresh. Healthy nodes become due for rechecking at 75% of the subscription freshness window by default (18 hours with the default 24-hour window).
+- A failed check immediately takes a node out of the feed. Previously working nodes get another check after they have been offline for at least 15 minutes. If they fail again, they free their slot. New candidates that fail free their slot on the first failure. A failed configuration becomes eligible for rediscovery from an upstream source after a 24-hour cooldown.
+- Refreshes advance through each source so already known or failed links at the top do not consume the new-candidate quota. The dashboard shows how many nodes are currently published, pending, or in cooldown.
 
 ## Requirements
 

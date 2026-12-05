@@ -48,6 +48,8 @@ class Settings:
     batch_size = 1
 
     recheck = bounded_int("NODE_RECHECK_SECONDS", 86400, 86400, 604800)
+    failure_retry = 900
+    failure_cooldown = 86400
     timeout = bounded_int("CONNECT_TIMEOUT_SECONDS", 8, 8, 10)
     source_timeout = bounded_int("SOURCE_TIMEOUT_SECONDS", 15, 5, 30)
     max_source_bytes = bounded_int("MAX_SOURCE_BYTES", 2000000, 64000, 5000000)
