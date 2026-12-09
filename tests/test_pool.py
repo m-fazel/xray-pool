@@ -1,5 +1,6 @@
 import base64
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app import checker, db, parser, web, worker
+from app.reset import reset_pool
 from app.config import S
 
 TOKEN = 'local-test-token'
@@ -99,6 +101,77 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
     def sources(self, *urls):
         with db.conn() as conn:
             conn.executemany('INSERT INTO sources(url,added) VALUES(?,?)', [(url, self.now) for url in urls])
+
+    async def test_reset_backs_up_results_and_restarts_registered_sources(self):
+        existing, new = 'https://a.example/sub', 'https://b.example/sub'
+        self.sources(existing)
+        with patch.object(worker, '_fetch_limited', return_value=GOOD):
+            await worker.refresh()
+        with db.conn() as conn:
+            db.quarantine(conn, parser.fp(BAD), self.now + S.failure_cooldown)
+
+        backup = S.data_dir / 'backup.sqlite3'
+        self.assertEqual(reset_pool(backup, [existing, new, new]), (1, 1))
+        with sqlite3.connect(backup) as snapshot:
+            self.assertEqual(snapshot.execute('SELECT uri FROM nodes').fetchone()[0], GOOD)
+            self.assertEqual(snapshot.execute('SELECT fp FROM node_cooldowns').fetchone()[0], parser.fp(BAD))
+            self.assertEqual(snapshot.execute('SELECT next_offset FROM sources').fetchone()[0], 1)
+        snapshot.close()
+        self.assertEqual(db.rows('SELECT * FROM nodes'), [])
+        self.assertEqual(db.rows('SELECT * FROM node_cooldowns'), [])
+        self.assertEqual(
+            db.rows('SELECT url,last_fetch,last_error,next_offset FROM sources ORDER BY id'),
+            [{'url': url, 'last_fetch': None, 'last_error': None, 'next_offset': 0} for url in (existing, new)],
+        )
+        with patch.object(worker, '_fetch_limited', return_value=BAD):
+            await worker.refresh()
+        self.assertEqual(db.one('SELECT uri,state FROM nodes'), {'uri': BAD, 'state': 'pending'})
+        with self.assertRaises(FileExistsError):
+            reset_pool(backup)
+        self.assertIsNotNone(db.one('SELECT uri FROM nodes'))
+
+    async def test_location_counts_and_feeds_use_fresh_exit_country(self):
+        configs = [
+            ('fast-us', 'US', 5, 'online', self.now),
+            ('second-us', 'US', 10, 'online', self.now),
+            ('fast-jp', 'jp', 30, 'online', self.now),
+            ('fast-sg', ' SG ', 35, 'online', self.now),
+            ('fast-br', 'BR', 40, 'online', self.now),
+            ('fast-za', 'ZA', 45, 'online', self.now),
+            ('fast-tr', 'TR', 50, 'online', self.now),
+            ('fast-au', 'AU', 55, 'online', self.now),
+            ('fast-de', 'DE', 60, 'online', self.now),
+            ('unknown', None, 1, 'online', self.now),
+            ('expired', 'DE', 2, 'online', self.now - S.subscription_max_age - 1),
+            ('pending', 'DE', 3, 'pending', self.now),
+        ]
+        with db.conn() as conn:
+            for name, code, latency, state, success in configs:
+                uri = f'trojan://{name}@proxy.example:443'
+                conn.execute(
+                    'INSERT INTO nodes(fp,uri,cc,ip,latency,state,success) VALUES(?,?,?,?,?,?,?)',
+                    (parser.fp(uri), uri, code, '1.1.1.1', latency, state, success),
+                )
+
+        with patch.object(S, 'subscription_max_nodes', 2):
+            self.assertEqual([uri.split('@')[0] for uri in await self.feed()],
+                             ['trojan://fast-us', 'trojan://fast-jp'])
+            self.assertEqual(len(await self.feed('asia')), 2)
+            for scope in ('jp', 'east-asia', 'southeast-asia', 'south-america', 'latin-america',
+                          'africa', 'west-asia', 'middle-east', 'oceania', 'europe'):
+                with self.subTest(scope=scope):
+                    self.assertEqual(len(await self.feed(scope)), 1)
+            response = await self.api.get('/sub/locations', params={'token': TOKEN})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers['cache-control'], 'no-store')
+            coverage = response.json()
+            self.assertEqual(coverage['all'], 2)
+            self.assertEqual(coverage['regions']['asia'], 2)
+            self.assertEqual(coverage['countries']['DE'], 1)
+            self.assertEqual(coverage['unclassified'], 1)
+            for endpoint in ('locations', 'africa', 'jp'):
+                response = await self.api.get(f'/sub/{endpoint}')
+                self.assertEqual(response.status_code, 401)
 
     async def test_refresh_check_remove_and_rediscover_at_capacity(self):
         source_a = 'https://a.example/sub'

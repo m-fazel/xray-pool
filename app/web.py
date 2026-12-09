@@ -2,10 +2,14 @@ import asyncio,json,secrets,time,base64
 from contextlib import asynccontextmanager
 from urllib.parse import quote
 from fastapi import FastAPI,HTTPException,Header
-from fastapi.responses import HTMLResponse,PlainTextResponse
+from fastapi.responses import HTMLResponse,JSONResponse,PlainTextResponse
 from pydantic import BaseModel,HttpUrl
 from . import db,worker
 from .config import S
+from .regions import REGIONS
+
+COUNTRY_CODE = "UPPER(TRIM(cc))"
+COUNTRY_BUCKET = f"CASE WHEN {COUNTRY_CODE} GLOB '[A-Z][A-Z]' AND {COUNTRY_CODE} NOT IN ('XX','ZZ') THEN {COUNTRY_CODE} END"
 @asynccontextmanager
 async def lifespan(app):
     db.init(); worker.trim_node_pool(); task=asyncio.create_task(worker.loop()); yield; task.cancel()
@@ -70,15 +74,28 @@ async def scan(x_admin_token:str|None=Header(default=None)):
     auth(x_admin_token)
     worker.scan_requested = True
     return {'ok':True, 'queued':True}
-def build_subscription(token: str|None, country_code: str|None=None):
+def build_subscription(token: str|None, scope='all'):
     subscription_auth(token)
     cutoff = time.time() - S.subscription_max_age
-    sql = f"SELECT uri,cc,ip,latency,speed FROM nodes WHERE {db.PUBLISHABLE}"
+    sql = f"SELECT id,uri,{COUNTRY_BUCKET} AS cc,ip,latency,speed FROM nodes WHERE {db.PUBLISHABLE}"
     params = [cutoff]
-    if country_code:
-        sql += " AND UPPER(cc)=?"
-        params.append(country_code.upper())
-    sql += " ORDER BY latency, id LIMIT ?"
+    if scope in REGIONS:
+        codes = sorted(REGIONS[scope])
+        sql += f" AND {COUNTRY_CODE} IN ({','.join('?' for _ in codes)})"
+        params.extend(codes)
+    elif scope != 'all':
+        sql += f" AND {COUNTRY_CODE}=?"
+        params.append(scope.upper())
+
+    if scope == 'all' or scope in REGIONS:
+        # Give each verified country a turn before taking more from the same one.
+        sql = f"""SELECT * FROM (
+                     SELECT * FROM ({sql})
+                     ORDER BY cc IS NULL, ROW_NUMBER() OVER (PARTITION BY cc ORDER BY latency, id),
+                              latency, id LIMIT ?
+                 ) ORDER BY latency, id"""
+    else:
+        sql += " ORDER BY latency, id LIMIT ?"
     params.append(S.subscription_max_nodes)
 
     links=[]
@@ -89,7 +106,7 @@ def build_subscription(token: str|None, country_code: str|None=None):
         speed=f"{n['speed']:.1f}Mbps" if n['speed'] is not None else 'na'
         links.append(n['uri'].split('#',1)[0]+'#'+quote(f'{flag} {cc} | {n["ip"]} | {ping} | {speed}',safe=''))
 
-    title = 'Xray Pool' if not country_code else f'Xray Pool {country_code.upper()}'
+    title = 'Xray Pool' if scope == 'all' else f"Xray Pool {scope.replace('-', ' ').upper()}"
     return PlainTextResponse(
         base64.b64encode('\n'.join(links).encode()).decode(),
         headers={'Cache-Control':'no-store','profile-title':title},
@@ -101,12 +118,34 @@ def sub(token:str|None=None):
     return build_subscription(token)
 
 
-@app.get('/sub/{country_code}')
-def sub_country(country_code: str, token: str|None=None):
-    cc = country_code.upper()
-    if len(cc) != 2 or not cc.isalpha():
-        raise HTTPException(404, 'Use a two-letter ISO country code, e.g. /sub/ru')
-    return build_subscription(token, cc)
+@app.get('/sub/locations')
+def sub_locations(token: str|None=None):
+    subscription_auth(token)
+    grouped = db.rows(
+        f"""SELECT {COUNTRY_BUCKET} AS code, COUNT(*) AS nodes
+            FROM nodes WHERE {db.PUBLISHABLE} GROUP BY code ORDER BY code""",
+        (time.time() - S.subscription_max_age,),
+    )
+    counts = {row['code']: row['nodes'] for row in grouped}
+    limit = S.subscription_max_nodes
+    regions = {
+        name: min(limit, sum(counts.get(code, 0) for code in codes))
+        for name, codes in REGIONS.items()
+    }
+    return JSONResponse({
+        'all': min(limit, sum(counts.values())),
+        'countries': {code: min(limit, count) for code, count in counts.items() if code},
+        'regions': regions,
+        'unclassified': counts.get(None, 0),
+    }, headers={'Cache-Control': 'no-store'})
+
+
+@app.get('/sub/{scope}')
+def sub_scope(scope: str, token: str|None=None):
+    scope = scope.lower()
+    if scope not in REGIONS and (len(scope) != 2 or not scope.isascii() or not scope.isalpha()):
+        raise HTTPException(404, 'Use a region or a two-letter country code, e.g. /sub/europe or /sub/de')
+    return build_subscription(token, scope)
 @app.get('/',response_class=HTMLResponse)
 def dashboard(): return HTML
 HTML=r'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xray Pool</title><style>

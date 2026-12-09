@@ -70,8 +70,19 @@ Use SUBSCRIPTION_TOKEN from .env:
 - Germany: http://127.0.0.1:8787/sub/de?token=YOUR_SUBSCRIPTION_TOKEN
 - United States: http://127.0.0.1:8787/sub/us?token=YOUR_SUBSCRIPTION_TOKEN
 - Türkiye: http://127.0.0.1:8787/sub/tr?token=YOUR_SUBSCRIPTION_TOKEN
+- Japan: http://127.0.0.1:8787/sub/jp?token=YOUR_SUBSCRIPTION_TOKEN
+- Regional feeds: use one of the following slugs after `/sub/`.
+  - `europe`, `africa`, `north-america`, `south-america`, `latin-america`, `oceania`
+  - `asia`, `central-asia`, `east-asia`, `south-asia`, `southeast-asia`, `west-asia`, `middle-east`
+- Available locations and feed counts (JSON): http://127.0.0.1:8787/sub/locations?token=YOUR_SUBSCRIPTION_TOKEN
+
+Feeds use the country of the measured exit IP. Regions can overlap. When a multi-country feed reaches its limit, each verified country gets a turn before the feed takes more entries from the same country. Nodes with an unknown country still appear in the global feed when space is available. Add country-specific upstream subscriptions to expand geographic coverage. Empty regional feeds fill as healthy nodes from those locations are discovered.
 
 For v2rayNG outside the VPS, put the app behind an HTTPS reverse proxy and use its public HTTPS URL. Do not bind FastAPI to 0.0.0.0 or expose port 8787 directly.
+
+## Rescan from scratch
+
+Stop the pool service and run `python -m app.reset --backup /path/to/new-backup.sqlite3` with the installation's virtual environment and working directory. The command saves a private SQLite backup, clears discovered nodes and cooldowns, and resets fetch progress for registered sources. Pass `--source URL` for each additional subscription you want to register during the reset. Start the service to fetch sources immediately. Feeds refill as probes succeed.
 
 ## Resource tuning
 
